@@ -4,6 +4,8 @@ const path = require('path');
 
 let mainWindow;
 let captureWindow;
+let captureDisplay = null; // Display being captured (the one under the cursor)
+let captureImage = null; // Screenshot of that display, taken before the overlay opens
 let tray = null;
 let currentLanguage = 'auto'; // Default language setting
 let isCapturing = false; // Flag to prevent multiple captures
@@ -46,6 +48,7 @@ app.on('ready', () => {
 			captureWindow.close();
 			captureWindow = null;
 		}
+		captureImage = null;
 		isCapturing = false; // Reset flag when cancelled
 	});
 
@@ -90,16 +93,19 @@ async function startScreenCapture() {
 			captureWindow = null;
 		}
 		
-		// Get all displays
-		const displays = screen.getAllDisplays();
-		const primaryDisplay = screen.getPrimaryDisplay();
+		// Capture the display the mouse cursor is currently on
+		captureDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+		const { bounds } = captureDisplay;
 		
-		// Create capture window covering all screens
+		// Take the screenshot before the overlay appears
+		captureImage = await grabDisplay(captureDisplay);
+		
+		// Create capture window covering the active display
 		captureWindow = new BrowserWindow({
-			width: primaryDisplay.bounds.width,
-			height: primaryDisplay.bounds.height,
-			x: primaryDisplay.bounds.x,
-			y: primaryDisplay.bounds.y,
+			width: bounds.width,
+			height: bounds.height,
+			x: bounds.x,
+			y: bounds.y,
 			transparent: false,
 			frame: false,
 			alwaysOnTop: true,
@@ -113,23 +119,18 @@ async function startScreenCapture() {
 			}
 		});
 
+		// Re-apply bounds: Windows can misplace a new window on a display
+		// whose scaling differs from the primary display
+		captureWindow.setBounds(bounds);
+
 		// Handle capture window close event
 		captureWindow.on('closed', () => {
 			captureWindow = null;
 			isCapturing = false; // Reset flag when window closes
 		});
 
-		// Get screenshot of entire screen first
-		const sources = await desktopCapturer.getSources({
-			types: ['screen'],
-			thumbnailSize: {
-				width: primaryDisplay.bounds.width,
-				height: primaryDisplay.bounds.height
-			}
-		});
-
-		if (sources.length > 0) {
-			const screenshot = sources[0].thumbnail.toDataURL();
+		if (captureImage) {
+			const screenshot = captureImage.toDataURL();
 			
 			// Load capture interface and wait for it to be ready
 			await captureWindow.loadFile('./ui/capture.html');
@@ -147,33 +148,53 @@ async function startScreenCapture() {
 			captureWindow.show();
 			captureWindow.focus();
 		}
+		captureWindow.setBounds(bounds);
 	} catch (error) {
 		console.error('Screen capture error:', error);
 		isCapturing = false; // Reset flag on error
 	}
 }
 
+// Screenshot one display at its full pixel resolution
+async function grabDisplay(display) {
+	const scale = display.scaleFactor || 1;
+	const sources = await desktopCapturer.getSources({
+		types: ['screen'],
+		thumbnailSize: {
+			width: Math.round(display.bounds.width * scale),
+			height: Math.round(display.bounds.height * scale)
+		}
+	});
+	if (sources.length === 0) return null;
+
+	// Match the source to the display; fall back to display order if
+	// the source has no display id
+	let source = sources.find(s => s.display_id === String(display.id));
+	if (!source) {
+		const index = screen.getAllDisplays().findIndex(d => d.id === display.id);
+		source = sources[index] || sources[0];
+	}
+	return source.thumbnail;
+}
+
 async function captureSelectedArea(bounds) {
 	try {
-		// Get screenshot again for processing
-		const sources = await desktopCapturer.getSources({
-			types: ['screen'],
-			thumbnailSize: {
-				width: screen.getPrimaryDisplay().bounds.width,
-				height: screen.getPrimaryDisplay().bounds.height
-			}
-		});
+		// Use the screenshot taken when the capture started
+		const screenshot = captureImage;
+		captureImage = null;
 
-		if (sources.length > 0) {
-			const screenshot = sources[0].thumbnail;
-			
-			// Crop the image to selected area
-			const canvas = require('electron').nativeImage.createFromBuffer(screenshot.toPNG());
-			const croppedImage = canvas.crop({
-				x: Math.round(bounds.x),
-				y: Math.round(bounds.y),
-				width: Math.round(bounds.width),
-				height: Math.round(bounds.height)
+		if (screenshot && captureDisplay) {
+			// Selection is in window (DIP) coordinates; convert to image pixels
+			const imgSize = screenshot.getSize();
+			const sx = imgSize.width / captureDisplay.bounds.width;
+			const sy = imgSize.height / captureDisplay.bounds.height;
+			const x = Math.max(0, Math.round(bounds.x * sx));
+			const y = Math.max(0, Math.round(bounds.y * sy));
+			const croppedImage = screenshot.crop({
+				x,
+				y,
+				width: Math.min(imgSize.width - x, Math.round(bounds.width * sx)),
+				height: Math.min(imgSize.height - y, Math.round(bounds.height * sy))
 			});
 
 			// Convert cropped image to base64 data URL instead of saving to file
