@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, desktopCapturer, screen, clipboard, Tray, Menu, nativeImage, globalShortcut } = require('electron');
 const { exec } = require('child_process');
 const path = require('path');
+const fs = require('fs');
 
 let mainWindow;
 let captureWindow;
@@ -8,6 +9,33 @@ let tray = null;
 let currentLanguage = 'auto'; // Default language setting
 let isCapturing = false; // Flag to prevent multiple captures
 let autoCopyEnabled = true; // Default auto-copy setting
+
+// Persisted window/tray preferences (stored in the user data folder)
+let settings = {
+	closeToTray: true,     // Clicking X hides to tray instead of asking
+	startInTray: false     // Launch hidden in the tray
+};
+
+function getSettingsPath() {
+	return path.join(app.getPath('userData'), 'settings.json');
+}
+
+function loadSettings() {
+	try {
+		const saved = JSON.parse(fs.readFileSync(getSettingsPath(), 'utf8'));
+		settings = { ...settings, ...saved };
+	} catch (e) {
+		// No settings file yet (first run) or unreadable: keep defaults
+	}
+}
+
+function saveSettings() {
+	try {
+		fs.writeFileSync(getSettingsPath(), JSON.stringify(settings, null, 2));
+	} catch (e) {
+		console.error('Failed to save settings:', e);
+	}
+}
 let options = {
     width: 340,
     height: 265,
@@ -16,6 +44,7 @@ let options = {
     frame: false, // Remove default frame for custom titlebar
     titleBarStyle: 'hidden',
     maximizable: false, // Disable fullscreen button
+	show: false, // Shown on 'ready-to-show' unless starting in tray
 	transparent: false,
 	webPreferences: {
 		nodeIntegration: false,
@@ -26,6 +55,7 @@ let options = {
 
 app.on('ready', () => {
     //init functions
+    loadSettings();
     createMainWindow();
     createTray();
     registerGlobalShortcuts();
@@ -216,11 +246,25 @@ async function captureSelectedArea(bounds) {
 function createMainWindow() {
 	mainWindow = new BrowserWindow(options);
 	mainWindow.setMenuBarVisibility(false);
+
+	// Start hidden in the tray if requested (setting or --hidden flag)
+	const startHidden = settings.startInTray || process.argv.includes('--hidden');
+	mainWindow.once('ready-to-show', () => {
+		if (!startHidden) {
+			mainWindow.show();
+		}
+	});
 	
-	// Custom close behavior with confirmation
+	// Custom close behavior
 	mainWindow.on('close', (event) => {
 		if (!app.isQuiting) {
 			event.preventDefault();
+
+			// Always minimize to tray without asking
+			if (settings.closeToTray) {
+				mainWindow.hide();
+				return false;
+			}
 			
 			// Show dialog asking user preference
 			const { dialog } = require('electron');
@@ -377,6 +421,24 @@ function updateTrayMenu() {
 			type: 'checkbox',
 			checked: autoCopyEnabled,
 			click: () => toggleAutoCopy()
+		},
+		{
+			label: 'Close Button Minimizes to Tray',
+			type: 'checkbox',
+			checked: settings.closeToTray,
+			click: (item) => {
+				settings.closeToTray = item.checked;
+				saveSettings();
+			}
+		},
+		{
+			label: 'Start Minimized to Tray',
+			type: 'checkbox',
+			checked: settings.startInTray,
+			click: (item) => {
+				settings.startInTray = item.checked;
+				saveSettings();
+			}
 		},
 		{ type: 'separator' },
 		{
