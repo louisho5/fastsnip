@@ -181,55 +181,113 @@
             processOCR(imageData);
         });
 
+        // Tesseract parameters applied to every worker. OEM (LSTM only) is
+        // set when the worker is created; the rest via setParameters.
+        const OCR_PARAMS = {
+            // PSM 6: Uniform block of text (good for screen snippets)
+            tessedit_pageseg_mode: '6',
+            tessedit_char_blacklist: '', // Allow all characters
+            tessedit_do_invert: '0',
+            tessedit_write_images: '0',
+            user_defined_dpi: '300', // Higher DPI for better quality
+            classify_bln_numeric_mode: '0',
+            textord_really_old_xheight: '0',
+            textord_min_xheight: '10'
+        };
+
+        // Auto mode, step 1: find the writing system (English stands in for all Latin-script text)
+        const SCRIPT_PASS_LANGS = 'eng+chi_tra+chi_sim+jpn+kor+rus+ara';
+        // Auto mode, step 2: for Latin text, try each language and keep the most confident
+        const LATIN_CANDIDATES = ['eng', 'pol', 'deu', 'fra', 'spa'];
+
+        // Workers are kept briefly between captures, then freed to save memory
+        const workers = new Map();
+        let workerIdleTimer = null;
+        let onOcrProgress = null;
+
+        function getWorker(langs) {
+            if (!workers.has(langs)) {
+                const promise = Tesseract.createWorker(langs, 1, {
+                    logger: m => { if (onOcrProgress) onOcrProgress(langs, m); }
+                }).then(async worker => {
+                    await worker.setParameters(OCR_PARAMS);
+                    return worker;
+                });
+                promise.catch(() => workers.delete(langs));
+                workers.set(langs, promise);
+            }
+            return workers.get(langs);
+        }
+
+        function scheduleWorkerCleanup() {
+            clearTimeout(workerIdleTimer);
+            workerIdleTimer = setTimeout(async () => {
+                const all = [...workers.values()];
+                workers.clear();
+                for (const promise of all) {
+                    try { await (await promise).terminate(); } catch (e) { /* already gone */ }
+                }
+            }, 2 * 60 * 1000);
+        }
+
+        async function recognizeWith(langs, imageData) {
+            const worker = await getWorker(langs);
+            const { data } = await worker.recognize(imageData);
+            return { langs, text: data.text || '', confidence: data.confidence || 0 };
+        }
+
+        // Share of letters in the text that are Latin script
+        function latinShare(text) {
+            const letters = text.match(/\p{L}/gu) || [];
+            if (letters.length === 0) return 0;
+            const latin = letters.filter(ch => /\p{Script=Latin}/u.test(ch)).length;
+            return latin / letters.length;
+        }
+
         async function processOCR(imageData) {
             const resultDiv = document.getElementById('result');
+            clearTimeout(workerIdleTimer);
 
-            // Use current language setting from tray
-            let languages;
-            if (currentLanguage === 'auto') {
-                languages = 'eng+chi_tra+chi_sim+jpn+kor+fra+deu+spa+rus+ara';
-            } else {
-                languages = currentLanguage;
-            }
-
-            resultDiv.innerHTML = `<span class="text-[12px] text-slate-600">Processing OCR (${currentLanguage})...</span>`;
+            const showStatus = msg => {
+                resultDiv.innerHTML = `<span class="text-[12px] text-slate-600">${msg}</span>`;
+            };
+            showStatus(`Processing OCR (${currentLanguage})...`);
 
             try {
-                const { data: { text } } = await Tesseract.recognize(
-                    imageData, // Use base64 data URL directly instead of file path
-                    languages,
-                    {
-                        logger: m => {
-                            if (m.status === 'recognizing text') {
-                                resultDiv.innerHTML = `<span class="text-[12px] text-slate-600">OCR Progress: ${Math.round(m.progress * 100)}%</span>`;
-                            }
-                        },
-                        // PSM (Page Segmentation Mode) options:
-                        // 3: Fully automatic page segmentation, but no OSD (default)
-                        // 6: Uniform block of text (good for documents)
-                        // 8: Single word
-                        // 13: Raw line. Treat the image as a single text line
-                        tessedit_pageseg_mode: '6',
+                let text;
+                let usedLanguage = currentLanguage;
 
-                        // OEM (OCR Engine Mode) options:
-                        // 0: Legacy engine only
-                        // 1: Neural nets LSTM engine only (best accuracy)
-                        // 2: Legacy + LSTM engines
-                        // 3: Default, based on what is available
-                        tessedit_ocr_engine_mode: '1',
+                if (currentLanguage === 'auto') {
+                    // Step 1: detect the writing system
+                    onOcrProgress = (langs, m) => {
+                        if (langs === SCRIPT_PASS_LANGS && m.status === 'recognizing text') {
+                            showStatus(`Detecting language: ${Math.round(m.progress * 100)}%`);
+                        }
+                    };
+                    const first = await recognizeWith(SCRIPT_PASS_LANGS, imageData);
+                    text = first.text;
+                    usedLanguage = 'auto';
 
-                        // Quality improvements
-                        tessedit_char_blacklist: '', // Allow all characters
-                        tessedit_do_invert: '0',
-                        tessedit_write_images: '0',
-                        user_defined_dpi: '300', // Higher DPI for better quality
-
-                        // Additional accuracy settings
-                        classify_bln_numeric_mode: '0',
-                        textord_really_old_xheight: '0',
-                        textord_min_xheight: '10'
+                    // Step 2: Latin script, so compare the Latin languages
+                    if (latinShare(first.text) >= 0.5) {
+                        showStatus('Detecting language: comparing Latin languages...');
+                        onOcrProgress = null;
+                        const results = await Promise.all(
+                            LATIN_CANDIDATES.map(lang => recognizeWith(lang, imageData))
+                        );
+                        const best = results.reduce((a, b) => (b.confidence > a.confidence ? b : a));
+                        text = best.text;
+                        usedLanguage = `auto → ${best.langs}`;
                     }
-                );
+                } else {
+                    onOcrProgress = (langs, m) => {
+                        if (m.status === 'recognizing text') {
+                            showStatus(`OCR Progress: ${Math.round(m.progress * 100)}%`);
+                        }
+                    };
+                    text = (await recognizeWith(currentLanguage, imageData)).text;
+                }
+                onOcrProgress = null;
 
                 // Remove unnecessary spaces but keep English word spacing and line breaks
                 const cleanedText = removeUnnecessarySpaces(text);
@@ -237,7 +295,7 @@
                 resultDiv.innerHTML = `
                     <div class="w-full h-full flex flex-col">
                         <div class="flex items-center justify-between mb-2 flex-shrink-0">
-                            <h2 class="text-start text-slate-600 text-[12px] font-semibold">Extracted Text (${currentLanguage})</h2>
+                            <h2 class="text-start text-slate-600 text-[12px] font-semibold">Extracted Text (${usedLanguage})</h2>
                             <button id="copyButton" class="bg-slate-100 stroke-slate-600 border border-slate-200 flex justify-center items-center rounded-[4px] px-2 py-[3px] duration-100 hover:border-slate-600 hover:bg-slate-200 text-[10px] font-medium">
                                 Copy
                             </button>
@@ -268,11 +326,14 @@
                     }, 2000);
                 }
             } catch (error) {
+                onOcrProgress = null;
                 resultDiv.innerHTML = `
                 <div class="text-center text-red-500 col-span-6 text-sm">
                     ❌ OCR Error: ${error.message}
                 </div>
             `;
+            } finally {
+                scheduleWorkerCleanup();
             }
         }
 
