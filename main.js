@@ -358,6 +358,12 @@ function updateTrayMenu() {
 					click: () => setLanguage('spa')
 				},
 				{
+					label: '🇵🇱 Polish',
+					type: 'radio',
+					checked: currentLanguage === 'pol',
+					click: () => setLanguage('pol')
+				},
+				{
 					label: '🇷🇺 Russian',
 					type: 'radio',
 					checked: currentLanguage === 'rus',
